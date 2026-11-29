@@ -2,22 +2,14 @@ from __future__ import annotations
 
 import logging
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
+from .rate_limit import RateLimitStop, retry_seconds
+
 log = logging.getLogger(__name__)
-
-
-def _rate_limit_wait(r: httpx.Response, attempt: int) -> int:
-    retry_after = r.headers.get("retry-after", "")
-    reset = r.headers.get("x-ratelimit-reset", "")
-    if retry_after.isdigit():
-        wait = int(retry_after)
-    elif r.headers.get("x-ratelimit-remaining") == "0" and reset.isdigit():
-        wait = int(reset) - int(time.time()) + 1
-    else:
-        wait = 10 * (2 ** attempt)
-    return max(1, min(wait, 120))
+MAX_RATE_LIMIT_WAIT = 15
 
 
 def get_json(
@@ -27,30 +19,45 @@ def get_json(
     headers: dict | None = None,
     max_retries: int = 5,
 ) -> dict | None:
-    """GET with retry/backoff and rate-limit handling. Returns None on give-up."""
+    """GET with transient retries and at most one short rate-limit retry."""
+    retried_rate_limit = False
     for attempt in range(max_retries):
+        has_retry = attempt + 1 < max_retries
         try:
-            r = client.get(url, params=params, headers=headers)
+            response = client.get(url, params=params, headers=headers)
         except httpx.TransportError as exc:
-            wait = 2 ** attempt
-            log.warning("network error (%s); retrying in %ss", exc, wait)
-            time.sleep(wait)
+            if has_retry:
+                wait = 2 ** attempt
+                log.warning("network error (%s); retrying in %ss", exc, wait)
+                time.sleep(wait)
             continue
 
-        if r.status_code == 200:
-            return r.json()
-        if r.status_code == 422:  # GitHub: bad query or beyond the 1000-result cap
-            log.warning("422 for params=%s: %s", params, r.text[:160])
+        status = response.status_code
+        if status == 200:
+            return response.json()
+        if status == 422:
+            log.warning("422 for params=%s: %s", params, response.text[:160])
             return None
-        if r.status_code in (403, 429):
-            wait = _rate_limit_wait(r, attempt)
-            log.warning("rate limited (%s); sleeping %ss", r.status_code, wait)
+        rate_limited = status == 429 or (
+            status == 403 and (response.headers.get("x-ratelimit-remaining") == "0"
+                               or "retry-after" in response.headers
+                               or "secondary rate limit" in response.text.lower()
+                               or "api rate limit exceeded" in response.text.lower())
+        )
+        if rate_limited:
+            service = urlsplit(url).hostname or "Source"
+            wait = retry_seconds(response.headers)
+            if not has_retry or retried_rate_limit or wait is None or wait > MAX_RATE_LIMIT_WAIT:
+                raise RateLimitStop(service, wait)
+            retried_rate_limit = True
+            log.warning("%s returned HTTP %s; retrying once in %ss", service, status, wait)
             time.sleep(wait)
             continue
-        if r.status_code >= 500:
-            time.sleep(2 ** attempt)
+        if status >= 500:
+            if has_retry:
+                time.sleep(2 ** attempt)
             continue
-        log.error("HTTP %s: %s", r.status_code, r.text[:160])
+        log.error("HTTP %s: %s", status, response.text[:160])
         return None
 
     log.error("giving up on %s", url)

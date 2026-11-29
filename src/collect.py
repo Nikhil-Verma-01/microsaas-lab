@@ -15,6 +15,8 @@ from collections import Counter
 import httpx
 
 from . import collect_general, collect_github, collect_hn
+from .logging_config import configure_logging
+from .rate_limit import stop_on_provider_error
 from .config import PAIN_PHRASES, RAW_PATH, USER_AGENT
 from .store import load_ids
 
@@ -34,9 +36,9 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)
+    configure_logging()
     args = parse_args()
     phrases = PAIN_PHRASES[: args.max_phrases]
 

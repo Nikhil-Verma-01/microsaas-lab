@@ -16,6 +16,8 @@ import time
 import httpx
 import pandas as pd
 
+from .logging_config import configure_logging
+from .rate_limit import RateLimitStop, retry_seconds, stop_on_provider_error
 from .config import BRAVE_API_KEY, SCORED_PATH, USER_AGENT
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -37,9 +39,13 @@ def brave_search(query: str, client: httpx.Client, count: int = 5) -> list[dict]
         }
         try:
             r = client.get(BRAVE_URL, params={"q": query, "count": count}, headers=headers, timeout=10)
+            if r.status_code == 429:
+                raise RateLimitStop("Brave Search", retry_seconds(r.headers))
             if r.status_code == 200:
                 return r.json().get("web", {}).get("results", [])
             log.warning("Brave search returned status %s for query %r: %s", r.status_code, query, r.text[:100])
+        except RateLimitStop:
+            raise
         except Exception as exc:
             log.error("Brave search error: %s", exc)
 
@@ -48,12 +54,15 @@ def brave_search(query: str, client: httpx.Client, count: int = 5) -> list[dict]
         from .collect_general import search_engine_urls
         hits = search_engine_urls(query, max_results=count)
         return [{"title": h["title"], "url": h["url"], "description": h["snippet"]} for h in hits]
+    except RateLimitStop:
+        raise
     except Exception as exc:
         log.debug("Search fallback error: %s", exc)
         return []
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--top-n", type=int, default=25)
     args = ap.parse_args()

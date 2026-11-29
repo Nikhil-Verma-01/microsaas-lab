@@ -20,6 +20,8 @@ from datetime import datetime, timezone
 from urllib.parse import quote_plus, unquote, urlparse
 from typing import Iterator
 
+from .logging_config import configure_logging
+from .rate_limit import RateLimitStop, retry_seconds, stop_on_provider_error
 from .config import MIN_TEXT_CHARS, RAW_PATH
 from .schema import Document
 from .store import load_ids
@@ -86,6 +88,12 @@ NICHE_QUERIES = {
 }
 
 
+def raise_if_limited(page, url: str) -> None:
+    if getattr(page, "status", None) == 429:
+        headers = getattr(page, "headers", None) or {}
+        raise RateLimitStop(urlparse(url).hostname or "Web source", retry_seconds(headers))
+
+
 def search_engine_urls(query: str, max_results: int = 10) -> list[dict]:
     """Discover discussion URLs for query using Yahoo search via Scrapling Fetcher."""
     clean_q = query.replace("{", "").replace("}", "").strip()
@@ -94,6 +102,7 @@ def search_engine_urls(query: str, max_results: int = 10) -> list[dict]:
 
     try:
         page = Fetcher.get(search_url, timeout=15)
+        raise_if_limited(page, search_url)
         if page and page.status == 200:
             for li in page.css("ol.searchCenterMiddle li, div#web li, div.compText"):
                 h3 = li.css("h3")
@@ -124,6 +133,8 @@ def search_engine_urls(query: str, max_results: int = 10) -> list[dict]:
                 })
                 if len(results) >= max_results:
                     break
+    except RateLimitStop:
+        raise
     except Exception as exc:
         log.warning("Yahoo search error for query '%s': %s", clean_q, exc)
 
@@ -172,6 +183,7 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
         out["source"] = "reddit"
         try:
             page = Fetcher.get(url, timeout=20)
+            raise_if_limited(page, url)
             if page and page.status == 200:
                 # Try shreddit-post attributes
                 posts = page.css("shreddit-post")
@@ -200,6 +212,8 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
                 # Fallback: if body is too short or post was deleted, augment with hints
                 if len(out["text"]) < MIN_TEXT_CHARS:
                     out["text"] = f"{out['title']}\n\n{snippet_hint}\n\n{out['text']}".strip()
+        except RateLimitStop:
+            raise
         except Exception as exc:
             log.debug("Scrapling Reddit fetch failed for %s: %s", url, exc)
 
@@ -209,12 +223,14 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
         try:
             # First try plain Fetcher
             page = Fetcher.get(url, timeout=15)
+            raise_if_limited(page, url)
             text = page.get_all_text() if page and page.status == 200 else ""
             
             # If Quora prompts for JS or error, use StealthyFetcher
             if ("Please enable Javascript" in text or len(text) < 300) and StealthyFetcher is not None:
                 log.info("Quora JS challenge detected; using StealthyFetcher for %s", url)
                 page = StealthyFetcher.fetch(url, timeout=25000)
+                raise_if_limited(page, url)
                 text = page.get_all_text() if page else ""
 
             if text:
@@ -224,6 +240,8 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
                 # Clean text
                 lines = [l.strip() for l in text.splitlines() if len(l.strip()) > 20]
                 out["text"] = "\n\n".join(lines[:15]) if lines else snippet_hint
+        except RateLimitStop:
+            raise
         except Exception as exc:
             log.debug("Quora fetch failed for %s: %s", url, exc)
 
@@ -233,6 +251,7 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
         out["community"] = domain.replace("www.", "")
         try:
             page = Fetcher.get(url, timeout=20)
+            raise_if_limited(page, url)
             if page and page.status == 200:
                 h1 = page.css("h1")
                 if h1:
@@ -240,6 +259,8 @@ def scrape_discussion(url: str, title_hint: str = "", snippet_hint: str = "") ->
                 all_text = page.get_all_text()
                 lines = [l.strip() for l in all_text.splitlines() if len(l.strip()) > 30]
                 out["text"] = "\n\n".join(lines[:12]) if lines else snippet_hint
+        except RateLimitStop:
+            raise
         except Exception as exc:
             log.debug("Web fetch failed for %s: %s", url, exc)
 
@@ -311,8 +332,9 @@ def parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     args = parse_args()
 
     # Build query list

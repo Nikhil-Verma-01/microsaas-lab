@@ -68,8 +68,23 @@ python -m src.discover --track general --limit 30 --top-n 3
 
 The developer track uses saved GitHub and Hacker News documents by default. The general track uses the other sources in the saved corpus. For either track, pass `--raw path/to/documents.jsonl` to use a curated source set in the existing document format. Include a stable ID, URL, source, author, title, and actual discussion text for each document. Use approved sources and access methods. The general report command, `python -m src.generate_general_report`, uses the same pipeline and defaults to the general track.
 
-Each run writes `problems.jsonl`, `clusters.json`, `report.md`, and `scores.csv` under `data/discovery/developer/` or `data/discovery/general/`. A run can legitimately surface zero ideas. Clusters with fewer than two independent authors and URLs are retained as leads in `clusters.json`. Use `--model` to compare generation models on the same extracted evidence. Extraction and hypotheses are cached by inputs and model. Candidate evaluation refreshes on each run.
+Each run writes `problems.jsonl`, `clusters.json`, `report.md`, and `scores.csv` under `data/discovery/developer/` or `data/discovery/general/`. A run can legitimately surface zero ideas. Clusters with fewer than two independent authors and URLs are retained as leads in `clusters.json`. Use `--model` to compare generation models on the same extracted evidence. Extraction and hypotheses are cached by inputs and model. Completed evaluation stages are reused on restart. Use `--force` to refresh cached stages.
 
 Candidates stay on hold until reviewed demand evidence is available. Pass `--market-evidence path/to/reviewed.json` with entries keyed by the opportunity IDs in the report. Each entry needs `basis`, `url`, and `observation`. Use `paid_demand` for evidence about spend or willingness to pay for the specific workflow. For general utilities, `search_demand` also qualifies when it documents demand for the exact task. Include the observed result in the entry. Candidate IDs are stable across cached runs and change when the underlying hypothesis changes.
+
+Set `LLM_PROVIDER=ollama` for local inference or `LLM_PROVIDER=groq` for hosted inference. An explicit provider stays on its configured endpoint. For a one-off hosted run, prefix the command with `LLM_PROVIDER=groq`. Groq uses its configured `GROQ_MODEL` for stages that still have an Ollama-style model tag in `.env`. Pass `--model` with a Groq model ID to override ideation for that run.
+
+Collection and model requests can retry once when the provider advertises a cooldown and the retry fits within 15 seconds. A second rate limit, a longer or unknown wait, or an exhausted quota stops the run with exit code 75. Wait for the stated reset or resolve the reported quota issue, then rerun the same command without `--force` or `--rerun` to reuse saved work.
+
+### Diagnostic logs
+
+Discovery logs stage progress, extraction cache hits, and rate-limit details. A `429` entry includes the request stage and the quota information the provider returned, when available. Use debug logging for per-call timings and token usage from successful completions:
+
+```bash
+LLM_PROVIDER=groq python -m src.discover --track developer --limit 50 --top-n 3 \
+  --log-level DEBUG --log-file data/discovery/developer/run.log
+```
+
+Set `MICROSAAS_LOG_LEVEL` to change the default verbosity for other commands. Discovery appends to the log file only when `--log-file` is given.
 
 Earlier reports under `data/` are historical snapshots. Use the track-specific outputs for new discovery runs.

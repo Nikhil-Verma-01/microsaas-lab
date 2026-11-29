@@ -4,14 +4,17 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from collections import Counter
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from openai import OpenAI
 from pydantic import TypeAdapter
 
+from .logging_config import LOG_LEVELS, configure_logging
+from .rate_limit import stop_on_provider_error, validate_groq_model
 from .config import (
-    DATA_DIR, EXTRACT_MODEL, IDEATE_MODEL, LLM_API_KEY, LLM_BASE_URL, LLM_TIMEOUT, RAW_PATH,
+    DATA_DIR, EXTRACT_MODEL, IDEATE_MODEL, LLM_API_KEY, LLM_BASE_URL, LLM_PROVIDER, LLM_TIMEOUT, RAW_PATH,
 )
 from .extract import extract_one
 from .pipeline.hypothesize import generate_hypotheses_for_cluster
@@ -86,6 +89,10 @@ def group_problems(problems: list[dict], model: str, threshold: float) -> list[d
 
 def run(args: argparse.Namespace) -> None:
     track = ProductTrack(args.track)
+    if LLM_PROVIDER == "groq":
+        validate_groq_model(EXTRACT_MODEL)
+        validate_groq_model(args.model)
+    log.info("LLM provider=%s extraction=%s ideation=%s", LLM_PROVIDER, EXTRACT_MODEL, args.model)
     raw_path = args.raw or RAW_PATH
     with raw_path.open(encoding="utf-8") as source:
         documents = [json.loads(line) for line in source if line.strip()]
@@ -97,6 +104,7 @@ def run(args: argparse.Namespace) -> None:
     docs = list({d["id"]: d for d in documents}.values())
     if args.limit:
         docs = docs[:args.limit]
+    log.info("Run started track=%s documents=%d top_n=%d force=%s", track.value, len(docs), args.top_n, args.force)
 
     market_evidence = {}
     if args.market_evidence:
@@ -106,25 +114,41 @@ def run(args: argparse.Namespace) -> None:
 
     problems = []
     errors = 0
+    processed = 0
+    cache_stats = Counter()
     client = None
     if docs:
         if not LLM_API_KEY:
             raise ValueError("Configure an LLM provider before running discovery.")
-        client = OpenAI(base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=LLM_TIMEOUT)
-    for doc in docs:
-        extracted = extract_one(doc, client, EXTRACT_MODEL, track=track, force=args.force)
-        if extracted is None:
-            errors += 1
-        elif extracted.is_real_problem and extracted.tool_shaped and extracted.evidence_quote and extracted.url and extracted.problem.strip():
-            problems.append(extracted.model_dump())
+        client = OpenAI(max_retries=0, base_url=LLM_BASE_URL, api_key=LLM_API_KEY, timeout=LLM_TIMEOUT)
+    try:
+        for doc in docs:
+            extracted = extract_one(
+                doc, client, EXTRACT_MODEL, track=track, force=args.force, cache_stats=cache_stats,
+            )
+            processed += 1
+            if extracted is None:
+                errors += 1
+            elif extracted.is_real_problem and extracted.tool_shaped and extracted.evidence_quote and extracted.url and extracted.problem.strip():
+                problems.append(extracted.model_dump())
+            if processed % 10 == 0 and processed < len(docs):
+                log.info("Extraction progress processed=%d/%d cache_hits=%d grounded=%d errors=%d",
+                         processed, len(docs), cache_stats["hits"], len(problems), errors)
+    finally:
+        log.info("Extraction summary processed=%d/%d cache_hits=%d cache_misses=%d grounded=%d errors=%d",
+                 processed, len(docs), cache_stats["hits"], cache_stats["misses"], len(problems), errors)
 
+    log.info("Clustering problems=%d embedding_model=%s threshold=%g",
+             len(problems), args.embedding_model, args.distance_threshold)
     clusters = group_problems(problems, args.embedding_model, args.distance_threshold)
     eligible = [c for c in clusters if c["independent_evidence"] >= 2]
+    log.info("Clustering complete groups=%d eligible=%d", len(clusters), len(eligible))
     problems_by_id = {p["doc_id"]: p for p in problems}
     decisions, hypotheses, wedges, mvps, gtms = [], {}, {}, {}, {}
     failed_clusters = []
     for cluster in eligible[:args.top_n]:
         member_problems = [problems_by_id[doc_id] for doc_id in cluster["representatives"]]
+        log.info("Generating hypotheses cluster=%s independent_evidence=%d", cluster["id"], len(member_problems))
         result = generate_hypotheses_for_cluster(
             cluster, member_problems, client, force=args.force, model=args.model, track=track,
         )
@@ -133,8 +157,9 @@ def run(args: argparse.Namespace) -> None:
             continue
         for hypothesis in result.hypotheses:
             key = hypothesis.opportunity_id
+            log.info("Evaluating candidate cluster=%s opportunity=%s", cluster["id"], key)
             decision, wedge, mvp, gtm = evaluate_candidate(
-                hypothesis, client, force=True, model=args.model, market_evidence=market_evidence.get(key),
+                hypothesis, client, force=args.force, model=args.model, market_evidence=market_evidence.get(key),
             )
             decisions.append(decision)
             hypotheses[key] = hypothesis
@@ -176,6 +201,7 @@ def run(args: argparse.Namespace) -> None:
     )
 
 
+@stop_on_provider_error
 def main(default_track: ProductTrack | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--track", choices=[t.value for t in ProductTrack], required=default_track is None, default=default_track)
@@ -187,10 +213,12 @@ def main(default_track: ProductTrack | None = None) -> None:
     parser.add_argument("--distance-threshold", type=float, default=0.30)
     parser.add_argument("--market-evidence", type=Path, help="Reviewed evidence JSON keyed by opportunity ID")
     parser.add_argument("--force", action="store_true", help="Refresh cached extraction and hypotheses")
+    parser.add_argument("--log-level", choices=LOG_LEVELS, help="Set verbosity (default INFO)")
+    parser.add_argument("--log-file", type=Path, help="Append diagnostic logs to this file")
     args = parser.parse_args()
     if args.limit < 0 or args.top_n < 0 or not 0 < args.distance_threshold <= 2:
         parser.error("limits must be nonnegative and distance threshold must be in (0, 2]")
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging(args.log_level, args.log_file)
     run(args)
 
 

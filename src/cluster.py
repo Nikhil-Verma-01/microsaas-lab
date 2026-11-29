@@ -16,6 +16,9 @@ from pathlib import Path
 
 import numpy as np
 from openai import OpenAI
+
+from .logging_config import configure_logging
+from .rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from sentence_transformers import SentenceTransformer
 from sklearn.cluster import AgglomerativeClustering
 
@@ -48,7 +51,9 @@ def name_cluster(problems: list[str], client: OpenAI, model: str) -> str:
     )
     for _ in range(2):
         try:
-            resp = client.chat.completions.create(
+            resp = create_completion(
+                client,
+                stage="cluster_naming",
                 model=model,
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.2,
@@ -62,13 +67,16 @@ def name_cluster(problems: list[str], client: OpenAI, model: str) -> str:
             if cleaned:
                 time.sleep(1.2)  # rate limit buffer
                 return cleaned
+        except ProviderStop:
+            raise
         except Exception as exc:
-            log.warning("Cluster naming error: %s", exc)
+            log.warning("Cluster naming error: %s", type(exc).__name__)
             time.sleep(2)
     return "Workflow Automation & Productivity Tool"
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--distance-threshold", type=float, default=0.45, help="Cosine distance threshold (0.35-0.55)")
     ap.add_argument("--min-cluster-size", type=int, default=2)
@@ -111,7 +119,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    oai_client = OpenAI(**client_kwargs)
+    oai_client = OpenAI(max_retries=0, **client_kwargs)
 
     clusters = []
     noise_count = 0

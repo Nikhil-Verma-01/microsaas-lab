@@ -15,6 +15,9 @@ from pathlib import Path
 
 import pandas as pd
 from openai import OpenAI
+
+from .logging_config import configure_logging
+from .rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from tqdm import tqdm
 
 from .config import (
@@ -107,7 +110,10 @@ Verbatim evidence quotes:
 """
     for attempt in range(3):
         try:
-            resp = client.chat.completions.create(
+            resp = create_completion(
+                client,
+                stage="ideation",
+                item=cid,
                 model=IDEATE_MODEL,
                 messages=[
                     {"role": "system", "content": IDEATE_SYSTEM},
@@ -120,12 +126,15 @@ Verbatim evidence quotes:
             result = json.loads(raw)
             cache_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
             return result
+        except ProviderStop:
+            raise
         except Exception as exc:
             log.warning("Ideation attempt %d failed for cluster %s: %s", attempt, cid, exc)
     return None
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--top-n", type=int, default=20)
     args = ap.parse_args()
@@ -150,7 +159,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    oai_client = OpenAI(**client_kwargs)
+    oai_client = OpenAI(max_retries=0, **client_kwargs)
 
     report_rows = []
     md_sections = [

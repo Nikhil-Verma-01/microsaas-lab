@@ -13,10 +13,14 @@ import hashlib
 import json
 import logging
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Literal
 
 from openai import OpenAI
+
+from .logging_config import configure_logging
+from .rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from pydantic import BaseModel, ValidationError
 from tqdm import tqdm
 
@@ -91,7 +95,7 @@ def _load_cache(p: Path) -> ExtractedProblem | None:
 
 def extract_one(
     doc: dict, client: OpenAI, model: str, max_retries: int = 3, *,
-    track: ProductTrack | None = None, force: bool = False,
+    track: ProductTrack | None = None, force: bool = False, cache_stats: Counter | None = None,
 ) -> ExtractedProblem | None:
     doc_id = doc["id"]
     prompt = SYSTEM_PROMPT
@@ -104,14 +108,20 @@ def extract_one(
     digest = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()
     cache_path = EXTRACT_CACHE_DIR / f"{digest}.json"
     cached = None if force else _load_cache(cache_path)
+    if cache_stats is not None:
+        cache_stats["hits" if cached is not None else "misses"] += 1
     if cached is not None:
+        log.debug("stage=extraction item=%r cache=hit", doc_id)
         return cached
 
     user_content = f"Title: {doc.get('title', '')}\nSource URL: {doc.get('url', '')}\n\nContent:\n{content}"
 
     for attempt in range(max_retries):
         try:
-            response = client.chat.completions.create(
+            response = create_completion(
+                client,
+                stage="extraction",
+                item=doc_id,
                 model=model,
                 messages=[
                     {"role": "system", "content": prompt},
@@ -145,24 +155,22 @@ def extract_one(
                 prob.evidence_quote = ""
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             cache_path.write_text(prob.model_dump_json(indent=2), encoding="utf-8")
-            time.sleep(1.8)  # Polite pacing to stay under rate limits (e.g. 30 RPM)
+            time.sleep(2.1)  # Keep uncached extraction below 30 requests per minute.
             return prob
         except (json.JSONDecodeError, ValidationError) as exc:
-            log.warning("parse error doc=%s attempt=%d: %s", doc_id, attempt, exc)
-            time.sleep(2)
+            log.warning("parse error doc=%s attempt=%d: %s", doc_id, attempt, type(exc).__name__)
+            if attempt + 1 < max_retries:
+                time.sleep(2)
+        except ProviderStop:
+            raise
         except Exception as exc:
-            err_str = str(exc)
-            if "429" in err_str or "rate_limit" in err_str:
-                wait_time = 10 * (attempt + 1)
-                log.warning("Rate limit on doc=%s; sleeping %ds...", doc_id, wait_time)
-                time.sleep(wait_time)
-                continue
-            log.error("API error doc=%s: %s", doc_id, exc)
+            log.error("API error doc=%s: %s", doc_id, type(exc).__name__)
             break
     return None
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--limit", type=int, default=0, help="process only N docs (0=all)")
     ap.add_argument("--source", default="", help="filter docs by source/id prefix, e.g. 'web' or 'reddit'")
@@ -175,7 +183,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    client = OpenAI(**client_kwargs)
+    client = OpenAI(max_retries=0, **client_kwargs)
 
     if not RAW_PATH.exists():
         print(f"Error: {RAW_PATH} does not exist.")

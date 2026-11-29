@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from .logging_config import configure_logging
 from .config import CLUSTERS_PATH, PROBLEMS_PATH, SCORED_PATH
 
 # Ensure UTF-8 output on Windows consoles
@@ -55,7 +56,7 @@ def _growth_score(dates: list[str]) -> float:
     return sum(scores) / len(scores)
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     if not CLUSTERS_PATH.exists() or not PROBLEMS_PATH.exists():
         print("Error: clusters.json or problems.jsonl not found.")
         return

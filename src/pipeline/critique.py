@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
+
+from ..logging_config import configure_logging
+from ..rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from pydantic import ValidationError
 
 from ..config import (
@@ -133,7 +136,10 @@ Return valid JSON only matching the schema.
     target_model = model or IDEATE_MODEL
     for attempt in range(2):
         try:
-            resp = client.chat.completions.create(
+            resp = create_completion(
+                client,
+                stage="critique",
+                item=hypothesis.opportunity_id,
                 model=target_model,
                 messages=[
                     {"role": "system", "content": GENERAL_SYSTEM if hypothesis.track == ProductTrack.GENERAL else CRITIQUE_SYSTEM},
@@ -151,9 +157,11 @@ Return valid JSON only matching the schema.
             cache_file.write_text(json.dumps(critique.model_dump(), indent=2), encoding="utf-8")
             return critique
         except ValidationError as val_err:
-            log.warning("Validation error on critique %s attempt %d: %s", hypothesis.opportunity_id, attempt, val_err)
+            log.warning("Validation error on critique %s attempt %d: %s", hypothesis.opportunity_id, attempt, type(val_err).__name__)
+        except ProviderStop:
+            raise
         except Exception as exc:
-            log.warning("LLM call failed for critique %s attempt %d: %s", hypothesis.opportunity_id, attempt, exc)
+            log.warning("LLM call failed for critique %s attempt %d: %s", hypothesis.opportunity_id, attempt, type(exc).__name__)
 
     return None
 
@@ -190,8 +198,9 @@ def critique_cluster(
     return results
 
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cluster-id", type=int, default=0, help="Cluster ID to critique")
     ap.add_argument("--force", action="store_true", help="Bypass cache and force re-critique")
@@ -200,7 +209,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY, "timeout": LLM_TIMEOUT}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    client = OpenAI(**client_kwargs)
+    client = OpenAI(max_retries=0, **client_kwargs)
 
     print(f"\n=== Stage 4: Hostile Critique for Cluster #{args.cluster_id} ===\n")
     results = critique_cluster(args.cluster_id, client, force=args.force)

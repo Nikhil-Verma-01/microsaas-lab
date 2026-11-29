@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
+
+from ..logging_config import configure_logging
+from ..rate_limit import ProviderStop, RateLimitStop, create_completion, retry_seconds, stop_on_provider_error
 from pydantic import ValidationError
 
 from ..config import (
@@ -160,6 +163,8 @@ def search_duckduckgo(query: str, max_results: int = 4) -> list[dict]:
                 })
         return results
     except Exception as exc:
+        if type(exc).__name__ == "RatelimitException":
+            raise RateLimitStop("DuckDuckGo search") from None
         log.warning("DuckDuckGo search error for query %r: %s", query, exc)
         return []
 
@@ -177,6 +182,8 @@ def search_brave(query: str, max_results: int = 4) -> list[dict]:
     try:
         with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=10.0) as client:
             resp = client.get(url, params={"q": query, "count": max_results}, headers=headers)
+            if resp.status_code == 429:
+                raise RateLimitStop("Brave Search", retry_seconds(resp.headers))
             if resp.status_code == 200:
                 raw_results = resp.json().get("web", {}).get("results", [])
                 return [
@@ -187,6 +194,8 @@ def search_brave(query: str, max_results: int = 4) -> list[dict]:
                     }
                     for r in raw_results
                 ]
+    except RateLimitStop:
+        raise
     except Exception as exc:
         log.warning("Brave search error for query %r: %s", query, exc)
     return []
@@ -270,7 +279,10 @@ Return valid JSON only.
     target_model = model or IDEATE_MODEL
     for attempt in range(2):
         try:
-            resp = client.chat.completions.create(
+            resp = create_completion(
+                client,
+                stage="competitors",
+                item=hypothesis.opportunity_id,
                 model=target_model,
                 messages=[
                     {"role": "system", "content": GENERAL_SYSTEM if hypothesis.track == ProductTrack.GENERAL else COMPETITOR_SYSTEM},
@@ -298,9 +310,11 @@ Return valid JSON only.
             cache_file.write_text(json.dumps(research.model_dump(), indent=2), encoding="utf-8")
             return research
         except ValidationError as val_err:
-            log.warning("Validation error on opp %s attempt %d: %s", hypothesis.opportunity_id, attempt, val_err)
+            log.warning("Validation error on opp %s attempt %d: %s", hypothesis.opportunity_id, attempt, type(val_err).__name__)
+        except ProviderStop:
+            raise
         except Exception as exc:
-            log.warning("LLM call failed for opp %s attempt %d: %s", hypothesis.opportunity_id, attempt, exc)
+            log.warning("LLM call failed for opp %s attempt %d: %s", hypothesis.opportunity_id, attempt, type(exc).__name__)
 
     return None
 
@@ -325,8 +339,9 @@ def research_competitors_for_cluster(
     return results
 
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cluster-id", type=int, default=0, help="Cluster ID to research")
     ap.add_argument("--force", action="store_true", help="Bypass cache and force re-search")
@@ -335,7 +350,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY, "timeout": LLM_TIMEOUT}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    client = OpenAI(**client_kwargs)
+    client = OpenAI(max_retries=0, **client_kwargs)
 
     print(f"\n=== Stage 3: Competitor Research for Cluster #{args.cluster_id} ===\n")
     results = research_competitors_for_cluster(args.cluster_id, client, force=args.force)

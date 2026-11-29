@@ -14,6 +14,9 @@ from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
+
+from ..logging_config import configure_logging
+from ..rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from pydantic import ValidationError
 
 from ..config import (
@@ -195,7 +198,10 @@ Return valid JSON only.
 
     for attempt in range(3):
         try:
-            resp = client.chat.completions.create(
+            resp = create_completion(
+                client,
+                stage="hypotheses",
+                item=cid,
                 model=target_model,
                 messages=[
                     {"role": "system", "content": system},
@@ -246,15 +252,18 @@ Return valid JSON only.
             return hypothesis_set
 
         except ValidationError as val_err:
-            log.warning("Validation error on cluster %s attempt %d: %s", cid, attempt, val_err)
+            log.warning("Validation error on cluster %s attempt %d: %s", cid, attempt, type(val_err).__name__)
+        except ProviderStop:
+            raise
         except Exception as exc:
-            log.warning("LLM generation error on cluster %s attempt %d: %s", cid, attempt, exc)
+            log.warning("LLM generation error on cluster %s attempt %d: %s", cid, attempt, type(exc).__name__)
 
     return None
 
 
+@stop_on_provider_error
 def main() -> None:
-    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    configure_logging()
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--cluster-id", type=int, default=None, help="Specific cluster ID to hypothesize")
     ap.add_argument("--top-n", type=int, default=5, help="Number of clusters to process")
@@ -280,7 +289,7 @@ def main() -> None:
     client_kwargs = {"api_key": LLM_API_KEY, "timeout": LLM_TIMEOUT}
     if LLM_BASE_URL:
         client_kwargs["base_url"] = LLM_BASE_URL
-    client = OpenAI(**client_kwargs)
+    client = OpenAI(max_retries=0, **client_kwargs)
 
     targets = [c for c in clusters if c["id"] == args.cluster_id] if args.cluster_id is not None else clusters[: args.top_n]
 

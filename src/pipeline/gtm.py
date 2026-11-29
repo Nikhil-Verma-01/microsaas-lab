@@ -24,6 +24,9 @@ from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
+
+from ..logging_config import configure_logging
+from ..rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from pydantic import ValidationError
 
 from ..config import (
@@ -145,6 +148,7 @@ def evaluate_gtm(
 
     if client is None:
         client = OpenAI(
+            max_retries=0,
             base_url=LLM_BASE_URL,
             api_key=LLM_API_KEY or "none",
             timeout=LLM_TIMEOUT,
@@ -154,7 +158,10 @@ def evaluate_gtm(
     user_prompt = _build_gtm_prompt(hypothesis, wedge)
 
     try:
-        response = client.chat.completions.create(
+        response = create_completion(
+            client,
+            stage="gtm",
+            item=hypothesis.opportunity_id,
             model=model_name,
             messages=[
                 {"role": "system", "content": GENERAL_SYSTEM if hypothesis.track == ProductTrack.GENERAL else GTM_SYSTEM},
@@ -165,8 +172,10 @@ def evaluate_gtm(
             response_format={"type": "json_object"},
         )
         raw_text = response.choices[0].message.content or "{}"
+    except ProviderStop:
+        raise
     except Exception as exc:
-        log.error("LLM call failed for GTM %s: %s", hypothesis.opportunity_id, exc)
+        log.error("LLM call failed for GTM %s: %s", hypothesis.opportunity_id, type(exc).__name__)
         return None
 
     try:
@@ -199,7 +208,7 @@ def evaluate_gtm(
     try:
         plan = GTMPlan.model_validate(raw_data)
     except ValidationError as val_err:
-        log.warning("GTM validation error for %s: %s", hypothesis.opportunity_id, val_err)
+        log.warning("GTM validation error for %s: %s", hypothesis.opportunity_id, type(val_err).__name__)
         if hypothesis.track:
             return None
         plan = GTMPlan(
@@ -239,6 +248,7 @@ def evaluate_cluster_gtm(
     hyp_set = HypothesisSet.model_validate(json.loads(hyp_file.read_text(encoding="utf-8")))
 
     client = OpenAI(
+        max_retries=0,
         base_url=LLM_BASE_URL,
         api_key=LLM_API_KEY or "none",
         timeout=LLM_TIMEOUT,
@@ -265,6 +275,7 @@ def evaluate_cluster_gtm(
     return results
 
 
+@stop_on_provider_error
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 7-8: Distribution and Monetization Evaluator")
     parser.add_argument("--cluster-id", type=int, default=0, help="Cluster ID to analyze")
@@ -272,7 +283,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=None, help="LLM model override")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    configure_logging()
     plans = evaluate_cluster_gtm(args.cluster_id, force=args.force, model=args.model)
 
     print(f"\nGTM & Monetization Plans for Cluster {args.cluster_id} ({len(plans)} surviving candidates):")

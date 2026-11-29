@@ -26,6 +26,9 @@ from pathlib import Path
 from typing import Optional
 
 from openai import OpenAI
+
+from ..logging_config import configure_logging
+from ..rate_limit import ProviderStop, create_completion, stop_on_provider_error
 from pydantic import ValidationError
 
 from ..config import (
@@ -210,6 +213,7 @@ def assess_wedge(
 
     if client is None:
         client = OpenAI(
+            max_retries=0,
             base_url=LLM_BASE_URL,
             api_key=LLM_API_KEY or "none",
             timeout=LLM_TIMEOUT,
@@ -219,7 +223,10 @@ def assess_wedge(
     user_prompt = _build_wedge_prompt(hypothesis, competitors, critique)
 
     try:
-        response = client.chat.completions.create(
+        response = create_completion(
+            client,
+            stage="wedge",
+            item=hypothesis.opportunity_id,
             model=model_name,
             messages=[
                 {"role": "system", "content": GENERAL_SYSTEM if hypothesis.track == ProductTrack.GENERAL else WEDGE_SYSTEM},
@@ -230,8 +237,10 @@ def assess_wedge(
             response_format={"type": "json_object"},
         )
         raw_text = response.choices[0].message.content or "{}"
+    except ProviderStop:
+        raise
     except Exception as exc:
-        log.error("LLM call failed for wedge %s: %s", hypothesis.opportunity_id, exc)
+        log.error("LLM call failed for wedge %s: %s", hypothesis.opportunity_id, type(exc).__name__)
         return None
 
     try:
@@ -313,6 +322,7 @@ def assess_cluster_wedges(
     hyp_set = HypothesisSet.model_validate(json.loads(hyp_file.read_text(encoding="utf-8")))
 
     client = OpenAI(
+        max_retries=0,
         base_url=LLM_BASE_URL,
         api_key=LLM_API_KEY or "none",
         timeout=LLM_TIMEOUT,
@@ -346,6 +356,7 @@ def assess_cluster_wedges(
     return results
 
 
+@stop_on_provider_error
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stage 5: Differentiated Wedge Finder")
     parser.add_argument("--cluster-id", type=int, default=0, help="Cluster ID to analyze")
@@ -353,7 +364,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=None, help="LLM model override")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    configure_logging()
     wedges = assess_cluster_wedges(args.cluster_id, force=args.force, model=args.model)
 
     print(f"\nWedge Assessment for Cluster {args.cluster_id} ({len(wedges)} candidates):")

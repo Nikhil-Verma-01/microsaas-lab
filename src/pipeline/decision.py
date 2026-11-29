@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+from ..logging_config import configure_logging
 from ..config import (
     COMPETITOR_CACHE_DIR,
     CRITIQUE_CACHE_DIR,
@@ -365,7 +366,7 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="Bypass cache and force re-scoring")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    configure_logging()
     decisions = score_cluster(args.cluster_id, force=args.force)
 
     print(f"\n{'='*75}")

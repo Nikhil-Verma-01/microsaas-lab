@@ -27,6 +27,8 @@ from typing import Optional
 import pandas as pd
 from openai import OpenAI
 
+from ..logging_config import configure_logging
+from ..rate_limit import stop_on_provider_error
 from ..config import (
     CLUSTERS_PATH,
     COMPETITOR_CACHE_DIR,
@@ -88,6 +90,7 @@ def run_pipeline_for_cluster(
     """Runs the full pipeline for all hypotheses in a cluster."""
     if client is None:
         client = OpenAI(
+            max_retries=0,
             base_url=LLM_BASE_URL,
             api_key=LLM_API_KEY or "none",
             timeout=LLM_TIMEOUT,
@@ -318,6 +321,7 @@ def run_orchestrator(
 ) -> None:
     """Executes the pipeline over the specified clusters and generates final reports."""
     client = OpenAI(
+        max_retries=0,
         base_url=LLM_BASE_URL,
         api_key=LLM_API_KEY or "none",
         timeout=LLM_TIMEOUT,
@@ -386,6 +390,7 @@ def run_orchestrator(
     print(f"  - CSV:      {PIPELINE_SCORES_CSV_PATH}\n")
 
 
+@stop_on_provider_error
 def main() -> None:
     parser = argparse.ArgumentParser(description="End-to-End MicroSaaS Pipeline Orchestrator")
     parser.add_argument("--cluster-id", type=int, nargs="+", default=[0], help="One or more cluster IDs to evaluate")
@@ -393,7 +398,7 @@ def main() -> None:
     parser.add_argument("--model", type=str, default=None, help="LLM model override")
     args = parser.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    configure_logging()
     run_orchestrator(args.cluster_id, force=args.force, model=args.model)
 
 

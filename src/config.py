@@ -43,48 +43,58 @@ GROQ_KEY = (os.getenv("GROQ_KEY") or os.getenv("GROQ_API_KEY", "")).strip()
 OPENAI_API_KEY = (os.getenv("OPENAI_API_KEY") or os.getenv("OPEN_AI_KEY", "")).strip()
 BRAVE_API_KEY = os.getenv("BRAVE_API_KEY", "").strip()
 
-LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").lower()
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "").strip().lower()
 USE_OLLAMA = os.getenv("USE_OLLAMA", "").lower() in ("true", "1", "yes")
+ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
+
 
 def _check_ollama(url: str) -> bool:
     import socket
     from urllib.parse import urlparse
+
     try:
         p = urlparse(url)
         with socket.create_connection((p.hostname or "localhost", p.port or 11434), timeout=0.4):
             return True
-    except Exception:
+    except (OSError, ValueError):
         return False
 
-ollama_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-ollama_active = (LLM_PROVIDER == "ollama" or USE_OLLAMA or bool(os.getenv("OLLAMA_MODEL"))) and _check_ollama(ollama_url)
 
-# Configure LLM client settings (prioritize Ollama if active, then Groq, then OpenAI)
-if ollama_active:
+# An explicit provider always uses its own endpoint. Auto mode alone may
+# fall back to a cloud provider when a preferred local server is unavailable.
+if not LLM_PROVIDER or LLM_PROVIDER == "auto":
+    prefer_local = USE_OLLAMA or bool(os.getenv("OLLAMA_MODEL"))
+    if prefer_local and _check_ollama(ollama_url):
+        LLM_PROVIDER = "ollama"
+    else:
+        LLM_PROVIDER = "groq" if GROQ_KEY else "openai"
+
+if LLM_PROVIDER == "ollama":
     LLM_BASE_URL = ollama_url
     LLM_API_KEY = "ollama"
-    DEFAULT_MODEL = os.getenv("OLLAMA_MODEL") or os.getenv("IDEATE_MODEL") or "gpt-oss:20b"
-    EXTRACT_MODEL = os.getenv("EXTRACT_MODEL") or DEFAULT_MODEL
-    IDEATE_MODEL = os.getenv("IDEATE_MODEL") or DEFAULT_MODEL
-elif GROQ_KEY:
+    DEFAULT_MODEL = os.getenv("OLLAMA_MODEL") or "gpt-oss:20b"
+elif LLM_PROVIDER == "groq":
     LLM_BASE_URL = "https://api.groq.com/openai/v1"
     LLM_API_KEY = GROQ_KEY
-    DEFAULT_MODEL = "qwen/qwen3.8-27b"
-    EXTRACT_MODEL = os.getenv("EXTRACT_MODEL") if (os.getenv("EXTRACT_MODEL") and "gpt-oss:20b" not in os.getenv("EXTRACT_MODEL")) else "qwen/qwen3.8-27b"
-    IDEATE_MODEL = os.getenv("IDEATE_MODEL") or DEFAULT_MODEL
-else:
+    DEFAULT_MODEL = os.getenv("GROQ_MODEL") or "qwen/qwen3.8-27b"
+elif LLM_PROVIDER == "openai":
     LLM_BASE_URL = None
     LLM_API_KEY = OPENAI_API_KEY
     DEFAULT_MODEL = "gpt-4o-mini"
-    EXTRACT_MODEL = os.getenv("EXTRACT_MODEL") or DEFAULT_MODEL
-    IDEATE_MODEL = os.getenv("IDEATE_MODEL") or DEFAULT_MODEL
+else:
+    raise ValueError("LLM_PROVIDER must be ollama, groq, openai, or auto.")
 
-LLM_TIMEOUT = float(
-    os.getenv(
-        "LLM_TIMEOUT",
-        "900.0" if (LLM_PROVIDER == "ollama" or USE_OLLAMA or os.getenv("OLLAMA_MODEL")) else "120.0"
-    )
-)
+
+def _stage_model(name: str) -> str:
+    model = os.getenv(name, "").strip()
+    if LLM_PROVIDER == "groq" and ":" in model:
+        return DEFAULT_MODEL
+    return model or DEFAULT_MODEL
+
+
+EXTRACT_MODEL = _stage_model("EXTRACT_MODEL")
+IDEATE_MODEL = _stage_model("IDEATE_MODEL")
+LLM_TIMEOUT = float(os.getenv("LLM_TIMEOUT", "900.0" if LLM_PROVIDER == "ollama" else "120.0"))
 
 # Text hygiene: keeps LLM cost predictable and drops noise.
 MAX_TEXT_CHARS = 4000
